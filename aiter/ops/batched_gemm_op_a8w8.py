@@ -477,9 +477,12 @@ def batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant(
     On gfx950 the shape's flydsl tuned row, the one the bf16 entry runs,
     picks the kernel; a ``flydsl_mxfp8_4w_*`` row runs the batched 4-wave GEMM
     (``gemm_a8w8_mxfp8_4wave.flydsl_mxfp8_4wave_bmm``), which writes the codes and
-    scales into one buffer, allocated here; an opus row or none leaves the
-    choice to the runner, as does every other arch. A gfx950 row the fused epilogue would run slower
-    (``_fused_quant_falls_back``) runs as bf16 plus the same quant instead.
+    scales into one buffer, allocated here. On gfx1250 the tuned row picks
+    the tile too when it is a batched mxfp8_32 kernel or a compute kernel the
+    MXFP8 epilogue can serve. An opus row, any other gfx1250 row or no row
+    leaves the choice to the runner. A gfx950 row the fused epilogue would run
+    slower (``_fused_quant_falls_back``) runs as bf16 plus the same quant
+    instead.
     The quant is exact for the bf16 output of the kernel the fused call runs.
     Where that kernel or its K split differs from the bf16 entry's (an opus
     row, a split-K row run unsplit, the runner's own tile), the GEMM may
@@ -544,13 +547,13 @@ def _fused_quant_tuned_kernel(
     g: int, m: int, n: int, k: int, w_scale_block: str, gfx: str, cu_num: int
 ) -> str | None:
     """The kernelName of the preshuffle table's flydsl row for this shape, the
-    row the bf16 entry runs, so both entries share the tuned tile, on gfx950.
-    None (the runner's own choice) when there is no row or the row is not a
-    flydsl one, and on every other arch: a gfx1250 32x32 table row may name a
-    compute kernel, which has no fused epilogue, so that runner keeps its own
-    pick there."""
-    if gfx != "gfx950":
-        return None
+    row the bf16 entry runs, so both entries share the tuned tile. None (the
+    runner's own choice) when there is no row or the row is not a flydsl one.
+    gfx950 passes any flydsl name through (a name its runner does not accept
+    raises there, as it does for the bf16 entry). gfx1250 takes a batched
+    mxfp8_32 name, or a compute kernel whose MXFP8 epilogue can serve the
+    row-major batched operands (one K split, one N tile per CTA, row-major A);
+    any other row returns None so the runner picks a fused-compatible kernel."""
     cfg = lookup_mxscale_bmm_config(
         g,
         m,
@@ -563,7 +566,33 @@ def _fused_quant_tuned_kernel(
     )
     if cfg is None or cfg["libtype"] != "flydsl":
         return None
-    return cfg["kernelName"]
+    name = cfg["kernelName"]
+    if gfx == "gfx950":
+        return name
+    from .flydsl import batched_gemm_a8w8_gfx1250 as bmm_gfx1250
+    from .flydsl.mxfp8_bpreshuffle_gemm_gfx1250 import (
+        is_compute_wmma_kernel_name,
+        parse_mxfp8_32_wmma_kernel_name,
+    )
+
+    if bmm_gfx1250.parse_bmm_mx32_kernel_name(name) is not None:
+        return name
+    if not is_compute_wmma_kernel_name(name):
+        return None
+    compute = parse_mxfp8_32_wmma_kernel_name(name)
+    # The compute epilogue supports row-major MXFP8 with one K split and
+    # one N tile per CTA. Persistent, split-K and preshuffled-A variants
+    # still need the runner's fused-compatible fallback.
+    if (
+        compute is None
+        or compute["split_k"] != 1
+        or compute["persistent_n_tiles"] != 1
+        or compute["a_preshuffle"]
+        or compute["a_scale_preshuffled"]
+        or compute["fused_splitk"]
+    ):
+        return None
+    return name
 
 
 def batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant_supported(
