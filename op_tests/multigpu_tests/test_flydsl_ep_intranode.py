@@ -351,12 +351,14 @@ def run(
         print(f"skip: world {world} needs 2..8 GPUs, have {n_dev}")
         return True
     # (hidden, experts, top-k, max tokens per rank). Hidden 2880 (gpt-oss,
-    # 128 experts, top-4) is the shape whose rows end in a partial wave of
-    # 16-byte chunks on dispatch and combine.
+    # top-4; 16 experts per rank, i.e. its 128 experts at EP8) is the shape
+    # whose rows end in a partial wave of 16-byte chunks on dispatch and
+    # combine. Every shape scales its expert count with the world size, so
+    # each rank serves the same number of experts and every id is in range.
     shapes = shapes or [
         (5120, 48 * world, 6, 4096),
         (2048, 16 * world, 3, 1024),
-        (2880, 128, 4, 1024),
+        (2880, 16 * world, 4, 1024),
     ]
     tokens = tokens or [1, 7, 32, 192, 1000]
     # fp8 runs every shape; the other variants run the last two
